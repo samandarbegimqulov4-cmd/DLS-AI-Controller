@@ -1,0 +1,554 @@
+
+package com.example.dlscontroller
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * DLS frame preprocessing and image analysis.
+ *
+ * This module prepares screenshots for later object detection.
+ * It does not independently recognize football players or the ball.
+ */
+class FrameAnalyzer {
+
+    data class FrameInfo(
+        val width: Int,
+        val height: Int,
+        val timestamp: Long,
+        val brightness: Float,
+        val contrast: Float,
+        val isUsable: Boolean
+    )
+
+    data class Region(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int
+    )
+
+    data class ColorStats(
+        val red: Float,
+        val green: Float,
+        val blue: Float
+    )
+
+    private var previousTimestamp = 0L
+    private var processedFrames = 0L
+
+    fun analyze(bitmap: Bitmap): FrameInfo {
+        val width = bitmap.width
+        val height = bitmap.height
+
+        if (width <= 0 || height <= 0) {
+            return FrameInfo(
+                width, height, System.currentTimeMillis(),
+                0f, 0f, false
+            )
+        }
+
+        val stats = calculateColorStats(bitmap)
+        val brightness = (
+            stats.red * 0.299f +
+            stats.green * 0.587f +
+            stats.blue * 0.114f
+        )
+
+        val contrast = calculateContrast(bitmap)
+        val timestamp = System.currentTimeMillis()
+
+        processedFrames++
+        previousTimestamp = timestamp
+
+        return FrameInfo(
+            width = width,
+            height = height,
+            timestamp = timestamp,
+            brightness = brightness,
+            contrast = contrast,
+            isUsable = brightness > 0.02f &&
+                width >= 160 &&
+                height >= 160
+        )
+    }
+
+    fun calculateColorStats(bitmap: Bitmap): ColorStats {
+        val stepX = max(1, bitmap.width / 40)
+        val stepY = max(1, bitmap.height / 40)
+
+        var red = 0L
+        var green = 0L
+        var blue = 0L
+        var count = 0L
+
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val color = bitmap.getPixel(x, y)
+
+                red += Color.red(color)
+                green += Color.green(color)
+                blue += Color.blue(color)
+
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+
+        if (count == 0L) {
+            return ColorStats(0f, 0f, 0f)
+        }
+
+        return ColorStats(
+            red.toFloat() / (count * 255f),
+            green.toFloat() / (count * 255f),
+            blue.toFloat() / (count * 255f)
+        )
+    }
+
+    fun calculateContrast(bitmap: Bitmap): Float {
+        val stepX = max(1, bitmap.width / 30)
+        val stepY = max(1, bitmap.height / 30)
+
+        var sum = 0f
+        var sumSquared = 0f
+        var count = 0
+
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val color = bitmap.getPixel(x, y)
+
+                val gray = (
+                    Color.red(color) * 0.299f +
+                    Color.green(color) * 0.587f +
+                    Color.blue(color) * 0.114f
+                ) / 255f
+
+                sum += gray
+                sumSquared += gray * gray
+                count++
+
+                x += stepX
+            }
+            y += stepY
+        }
+
+        if (count == 0) return 0f
+
+        val mean = sum / count
+        val variance = max(
+            0f,
+            sumSquared / count - mean * mean
+        )
+
+        return kotlin.math.sqrt(variance)
+    }
+
+    fun cropRegion(
+        bitmap: Bitmap,
+        region: Region
+    ): Bitmap? {
+        val left = region.left.coerceIn(0, bitmap.width)
+        val top = region.top.coerceIn(0, bitmap.height)
+        val right = region.right.coerceIn(0, bitmap.width)
+        val bottom = region.bottom.coerceIn(0, bitmap.height)
+
+        if (right <= left || bottom <= top) {
+            return null
+        }
+
+        return Bitmap.createBitmap(
+            bitmap,
+            left,
+            top,
+            right - left,
+            bottom - top
+        )
+    }
+
+    fun normalizeX(x: Float, width: Int): Float {
+        if (width <= 0) return 0f
+        return (x / width).coerceIn(0f, 1f)
+    }
+
+    fun normalizeY(y: Float, height: Int): Float {
+        if (height <= 0) return 0f
+        return (y / height).coerceIn(0f, 1f)
+    }
+
+    fun denormalize(
+        point: Point2,
+        width: Int,
+        height: Int
+    ): Pair<Int, Int> {
+        return Pair(
+            (point.x * width).toInt().coerceIn(0, width - 1),
+            (point.y * height).toInt().coerceIn(0, height - 1)
+        )
+    }
+
+    fun getProcessedFrameCount(): Long {
+        return processedFrames
+    }
+
+    fun getLastTimestamp(): Long {
+        return previousTimestamp
+    }
+
+    fun reset() {
+        processedFrames = 0L
+        previousTimestamp = 0L
+    }
+}
+
+package com.example.dlscontroller
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+class ScreenObjectDetector {
+
+    enum class ObjectType {
+        BRIGHT_OBJECT,
+        DARK_OBJECT,
+        GREEN_REGION,
+        UNKNOWN
+    }
+
+    data class Detection(
+        val type: ObjectType,
+        val position: Point2,
+        val confidence: Float,
+        val pixelCount: Int
+    )
+
+    data class DetectionResult(
+        val detections: List<Detection>,
+        val frameWidth: Int,
+        val frameHeight: Int,
+        val timestamp: Long
+    )
+
+    private val sampleStep = 5
+    private val minimumPixels = 3
+
+    fun detect(bitmap: Bitmap): DetectionResult {
+        val detections = mutableListOf<Detection>()
+
+        val width = bitmap.width
+        val height = bitmap.height
+
+        if (width <= 0 || height <= 0) {
+            return DetectionResult(
+                emptyList(), width, height,
+                System.currentTimeMillis()
+            )
+        }
+
+        val regions = mutableMapOf<ObjectType, MutableList<Pair<Int, Int>>>()
+
+        var y = 0
+        while (y < height) {
+            var x = 0
+
+            while (x < width) {
+                val color = bitmap.getPixel(x, y)
+                val type = classifyColor(color)
+
+                if (type != ObjectType.UNKNOWN) {
+                    regions.getOrPut(type) {
+                        mutableListOf()
+                    }.add(Pair(x, y))
+                }
+
+                x += sampleStep
+            }
+
+            y += sampleStep
+        }
+
+        for ((type, pixels) in regions) {
+            if (pixels.size < minimumPixels) continue
+
+            val centerX = pixels.sumOf { it.first }.toFloat() /
+                pixels.size
+
+            val centerY = pixels.sumOf { it.second }.toFloat() /
+                pixels.size
+
+            val confidence = min(
+                0.95f,
+                pixels.size / 30f
+            )
+
+            detections.add(
+                Detection(
+                    type = type,
+                    position = Point2(
+                        (centerX / width).coerceIn(0f, 1f),
+                        (centerY / height).coerceIn(0f, 1f)
+                    ),
+                    confidence = confidence,
+                    pixelCount = pixels.size
+                )
+            )
+        }
+
+        return DetectionResult(
+            detections = detections,
+            frameWidth = width,
+            frameHeight = height,
+            timestamp = System.currentTimeMillis()
+        )
+    }
+
+    private fun classifyColor(color: Int): ObjectType {
+        val red = Color.red(color)
+        val green = Color.green(color)
+        val blue = Color.blue(color)
+
+        val brightness = (red + green + blue) / 3
+
+        if (brightness > 220 &&
+            abs(red - green) < 25 &&
+            abs(green - blue) < 25
+        ) {
+            return ObjectType.BRIGHT_OBJECT
+        }
+
+        if (brightness < 45) {
+            return ObjectType.DARK_OBJECT
+        }
+
+        if (green > red * 1.15 &&
+            green > blue * 1.10
+        ) {
+            return ObjectType.GREEN_REGION
+        }
+
+        return ObjectType.UNKNOWN
+    }
+
+    fun findBrightObjects(
+        result: DetectionResult
+    ): List<Detection> {
+        return result.detections.filter {
+            it.type == ObjectType.BRIGHT_OBJECT
+        }
+    }
+
+    fun findDarkObjects(
+        result: DetectionResult
+    ): List<Detection> {
+        return result.detections.filter {
+            it.type == ObjectType.DARK_OBJECT
+        }
+    }
+
+    fun findGreenRegions(
+        result: DetectionResult
+    ): List<Detection> {
+        return result.detections.filter {
+            it.type == ObjectType.GREEN_REGION
+        }
+    }
+
+    fun getMostConfident(
+        result: DetectionResult
+    ): Detection? {
+        return result.detections.maxByOrNull {
+            it.confidence
+        }
+    }
+
+    fun clearResult(): DetectionResult {
+        return DetectionResult(
+            emptyList(),
+            0,
+            0,
+            System.currentTimeMillis()
+        )
+    }
+}
+
+package com.example.dlscontroller
+
+import android.os.SystemClock
+
+/**
+ * Converts tactical decisions into Android accessibility gestures.
+ *
+ * Coordinates are normalized from 0.0 to 1.0.
+ * They must be calibrated for the user's DLS control layout.
+ */
+class DlsActionExecutor(
+    private val controls: ControlLayout = ControlLayout()
+) {
+
+    data class ControlLayout(
+        val joystickCenterX: Float = 0.15f,
+        val joystickCenterY: Float = 0.78f,
+        val passX: Float = 0.78f,
+        val passY: Float = 0.78f,
+        val shootX: Float = 0.93f,
+        val shootY: Float = 0.68f,
+        val pressureX: Float = 0.80f,
+        val pressureY: Float = 0.48f,
+        val tackleX: Float = 0.94f,
+        val tackleY: Float = 0.48f,
+        val switchX: Float = 0.68f,
+        val switchY: Float = 0.48f
+    )
+
+    private var lastActionTime = 0L
+
+    private val minimumIntervalMs = 120L
+
+    fun execute(action: TacticalAction): Boolean {
+        val now = SystemClock.elapsedRealtime()
+
+        if (now - lastActionTime < minimumIntervalMs) {
+            return false
+        }
+
+        val executed = when (action.kind) {
+            ActionKind.WAIT -> true
+
+            ActionKind.PASS ->
+                tap(controls.passX, controls.passY)
+
+            ActionKind.THROUGH_PASS ->
+                tap(controls.passX, controls.passY)
+
+            ActionKind.LOW_SHOT ->
+                tap(controls.shootX, controls.shootY)
+
+            ActionKind.LOFTED_SHOT ->
+                tap(controls.shootX, controls.shootY)
+
+            ActionKind.PRESSURE ->
+                tap(controls.pressureX, controls.pressureY)
+
+            ActionKind.TACKLE ->
+                tap(controls.tackleX, controls.tackleY)
+
+            ActionKind.SWITCH_PLAYER ->
+                tap(controls.switchX, controls.switchY)
+
+            ActionKind.CARRY ->
+                moveJoystick(action.target)
+        }
+
+        if (executed) {
+            lastActionTime = now
+        }
+
+        return executed
+    }
+
+    private fun tap(x: Float, y: Float): Boolean {
+        if (!validCoordinates(x, y)) return false
+
+        val serviceAvailable =
+            DlsAccessibilityService.tap(x, y)
+
+        return serviceAvailable != null
+    }
+
+    private fun moveJoystick(target: Point2?): Boolean {
+        if (target == null) return false
+
+        val x = target.x.coerceIn(0f, 1f)
+        val y = target.y.coerceIn(0f, 1f)
+
+        val dx = (x - 0.5f) * 0.25f
+        val dy = (y - 0.5f) * 0.25f
+
+        val endX = (
+            controls.joystickCenterX + dx
+        ).coerceIn(0f, 1f)
+
+        val endY = (
+            controls.joystickCenterY + dy
+        ).coerceIn(0f, 1f)
+
+        DlsAccessibilityService.swipe(
+            controls.joystickCenterX,
+            controls.joystickCenterY,
+            endX,
+            endY,
+            180L
+        )
+
+        return true
+    }
+
+    private fun validCoordinates(
+        x: Float,
+        y: Float
+    ): Boolean {
+        return x in 0f..1f && y in 0f..1f
+    }
+
+    fun resetCooldown() {
+        lastActionTime = 0L
+    }
+
+    fun isReady(): Boolean {
+        return SystemClock.elapsedRealtime() -
+            lastActionTime >= minimumIntervalMs
+    }
+}
+
+name: Build DLS Controller APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Extract original project
+        run: |
+          unzip -q DLS_Tactical_Controller_HONOR_X7c_v2.zip -d source
+
+      - name: Build APK
+        run: |
+          gradle --no-daemon \
+          -p source/DLS_AI_Football_Controller_v2 \
+          assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DLS-Controller-APK
+          path: source/DLS_AI_Football_Controller_v2/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
